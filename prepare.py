@@ -70,7 +70,12 @@ def download_pancreas_data():
                 "cell_type", "dataset_id", "assay",
                 "tissue", "donor_id",
             ],
+            var_column_names=["feature_id", "feature_name"],
         )
+
+    # Set var_names to Ensembl gene IDs (required by Geneformer and scGPT)
+    adata.var_names = adata.var["feature_id"].values
+    adata.var["gene_name"] = adata.var["feature_name"].values
 
     print(f"Downloaded {adata.n_obs} cells from {adata.obs['dataset_id'].nunique()} studies")
 
