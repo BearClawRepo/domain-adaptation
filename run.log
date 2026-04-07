@@ -1,0 +1,78 @@
+Setting up domain-adaptation environment...
+Cache directory: /Users/Morgan/.cache/domain-adaptation
+
+=== Pancreas Dataset ===
+Pancreas dataset already cached at /Users/Morgan/.cache/domain-adaptation/pancreas/pancreas_combined.h5ad
+
+Split sizes:
+  Train: 30485 cells
+  Val:   4356 cells
+  Test:  8711 cells (held out)
+
+Cell types (cell_type):
+  beta: 5376
+  acinar: 5308
+  pancreatic a cell: 5155
+  ductal: 3505
+  acinar cell: 1571
+  endothelial: 1024
+  pancreatic d cell: 968
+  t_cell: 898
+  type a enteroendocrine cell: 698
+  epithelial cell of exocrine pancreas: 597
+  stromal cell: 531
+  stellate: 459
+  innate lymphoid cell: 453
+  macrophage: 452
+  epithelial cell of pancreas: 426
+  endocrine cell: 415
+  enterocyte: 404
+  endothelial cell of vascular tree: 345
+  mesenchymal stem cell: 288
+  smooth muscle cell: 236
+  gamma: 150
+  cd8-positive, alpha-beta t cell: 149
+  b cell: 116
+  myeloid cell: 107
+  classical monocyte: 103
+  mesenchymal cell: 92
+  glial cell: 71
+  epithelial cell: 66
+  erythroblast: 61
+  type d enteroendocrine cell: 58
+  fibroblast: 56
+  dendritic cell: 55
+  epsilon: 52
+  neuron: 35
+  pp cell: 34
+  leukocyte: 24
+  enteric neuron: 23
+  monocyte: 17
+  endothelial cell of lymphatic vessel: 17
+  erythroid lineage cell: 15
+  natural killer cell: 12
+  mesothelial cell: 10
+  intermediate monocyte: 8
+  cd4-positive, alpha-beta t cell: 7
+  neutrophil: 6
+  pancreatic endocrine cell: 6
+  cord blood hematopoietic stem cell: 6
+  plasma cell: 5
+  erythroid progenitor cell: 4
+  mast: 4
+  schwann: 4
+  hepatic stellate cell: 3
+
+Batches (batch):
+  batch2: 3518
+  batch8: 3506
+  batch4: 3470
+  batch6: 3461
+  batch3: 3454
+  batch1: 3415
+  batch9: 3287
+  batch0: 3267
+  batch5: 1605
+  batch7: 1502
+
+✓ Setup complete. Run `uv run adapt.py` to start experiments.

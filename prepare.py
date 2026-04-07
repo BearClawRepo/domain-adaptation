@@ -28,14 +28,9 @@ RANDOM_SEED = 42
 TEST_FRACTION = 0.2               # held-out test split (stratified)
 VAL_FRACTION = 0.1                # validation split for early stopping
 
-# Pancreas dataset: 5 sequencing protocols, ~14K cells, 13 cell types
-PANCREAS_DATASETS = {
-    "baron":      "https://figshare.com/ndownloader/files/36954159",  # baron_human.h5ad
-    "muraro":     "https://figshare.com/ndownloader/files/36954162",  # muraro.h5ad
-    "segerstolpe":"https://figshare.com/ndownloader/files/36954165",  # segerstolpe.h5ad
-    "wang":       "https://figshare.com/ndownloader/files/36954168",  # wang.h5ad
-    "xin":        "https://figshare.com/ndownloader/files/36954171",  # xin.h5ad
-}
+# Pancreas dataset: pulled from CZ CELLxGENE Census
+# Multiple studies provide natural batch structure
+MAX_CELLS_PER_DATASET = 5000   # cap per study to keep total ~15K
 
 CELL_TYPE_COL = "cell_type"
 BATCH_COL = "batch"
@@ -47,7 +42,10 @@ N_HVG = 3000                      # highly variable genes selected for training
 # ---------------------------------------------------------------------------
 
 def download_pancreas_data():
-    """Download Pancreas multi-batch dataset if not cached."""
+    """
+    Download Pancreas multi-batch dataset from CZ CELLxGENE Census.
+    Multiple studies provide natural batch structure across sequencing protocols.
+    """
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     MODEL_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -56,75 +54,86 @@ def download_pancreas_data():
         print(f"Pancreas dataset already cached at {combined_path}")
         return combined_path
 
-    import urllib.request
+    import cellxgene_census
+    print("Querying CZ CELLxGENE Census for pancreas data...")
+
+    with cellxgene_census.open_soma() as census:
+        adata = cellxgene_census.get_anndata(
+            census,
+            organism="Homo sapiens",
+            obs_value_filter=(
+                "tissue_general == 'pancreas' and "
+                "is_primary_data == True and "
+                "cell_type != 'unknown'"
+            ),
+            obs_column_names=[
+                "cell_type", "dataset_id", "assay",
+                "tissue", "donor_id",
+            ],
+        )
+
+    print(f"Downloaded {adata.n_obs} cells from {adata.obs['dataset_id'].nunique()} studies")
+
+    # Use dataset_id as batch label (natural multi-study batch structure)
+    adata.obs[BATCH_COL] = adata.obs["dataset_id"].astype(str)
+
+    # Harmonize cell type labels to short names
+    adata = _harmonize_cell_types(adata)
+
+    # Cap large studies to avoid imbalance
     adatas = []
-    for name, url in PANCREAS_DATASETS.items():
-        local_path = DATA_DIR / f"{name}.h5ad"
-        if not local_path.exists():
-            print(f"Downloading {name}...")
-            urllib.request.urlretrieve(url, local_path)
-        adata = sc.read_h5ad(local_path)
-        adata.obs[BATCH_COL] = name
-        adata.obs_names = [f"{name}_{i}" for i in range(len(adata))]
-        adatas.append(adata)
-        print(f"  {name}: {adata.n_obs} cells, {adata.n_vars} genes")
+    for dataset_id, group in adata.obs.groupby(BATCH_COL):
+        idx = group.index
+        if len(idx) > MAX_CELLS_PER_DATASET:
+            rng = np.random.default_rng(RANDOM_SEED)
+            idx = rng.choice(idx, MAX_CELLS_PER_DATASET, replace=False)
+        adatas.append(adata[idx])
+    adata = ad.concat(adatas)
+    print(f"After capping: {adata.n_obs} cells, {adata.obs[BATCH_COL].nunique()} batches")
 
-    print("Concatenating datasets...")
-    combined = ad.concat(adatas, join="inner", label=BATCH_COL)
-    combined.obs[BATCH_COL] = combined.obs[BATCH_COL]
-
-    # Standardize cell type labels across batches
-    combined = _harmonize_cell_types(combined)
+    # Relabel batches as short names
+    batch_map = {v: f"batch{i}" for i, v in enumerate(sorted(adata.obs[BATCH_COL].unique()))}
+    adata.obs[BATCH_COL] = adata.obs[BATCH_COL].map(batch_map)
 
     # Basic preprocessing
-    sc.pp.filter_cells(combined, min_genes=200)
-    sc.pp.filter_genes(combined, min_cells=3)
-    sc.pp.normalize_total(combined, target_sum=1e4)
-    sc.pp.log1p(combined)
-    sc.pp.highly_variable_genes(combined, n_top_genes=N_HVG, batch_key=BATCH_COL)
+    sc.pp.filter_cells(adata, min_genes=200)
+    sc.pp.filter_genes(adata, min_cells=3)
+    sc.pp.normalize_total(adata, target_sum=1e4)
+    sc.pp.log1p(adata)
+    sc.pp.highly_variable_genes(adata, n_top_genes=N_HVG, batch_key=BATCH_COL)
 
-    combined.write_h5ad(combined_path)
-    print(f"Saved combined dataset: {combined.n_obs} cells, {combined.n_vars} genes → {combined_path}")
+    adata.write_h5ad(combined_path)
+    print(f"Saved: {adata.n_obs} cells, {adata.n_vars} genes → {combined_path}")
     return combined_path
 
 
 def _harmonize_cell_types(adata):
-    """Map dataset-specific cell type names to a common vocabulary."""
+    """Map CL ontology cell type names to short labels."""
     mapping = {
-        # Alpha cells
-        "alpha": "alpha", "PP": "alpha",
-        # Beta cells
-        "beta": "beta",
-        # Delta cells
-        "delta": "delta",
-        # Ductal
-        "ductal": "ductal",
-        # Acinar
-        "acinar": "acinar",
-        # Gamma/PP
-        "gamma": "gamma", "pp": "gamma",
-        # Stellate
-        "stellate": "stellate", "PSC": "stellate",
-        # Endothelial
-        "endothelial": "endothelial",
-        # Immune
-        "macrophage": "macrophage", "mast": "mast",
-        "t_cell": "t_cell", "schwann": "schwann",
-        # Epsilon
-        "epsilon": "epsilon",
+        "pancreatic alpha cell": "alpha",
+        "pancreatic beta cell": "beta",
+        "pancreatic delta cell": "delta",
+        "pancreatic ductal cell": "ductal",
+        "pancreatic acinar cell": "acinar",
+        "pancreatic pp cell": "gamma",
+        "pancreatic polypeptide cell": "gamma",
+        "pancreatic stellate cell": "stellate",
+        "endothelial cell": "endothelial",
+        "macrophage": "macrophage",
+        "mast cell": "mast",
+        "t cell": "t_cell",
+        "schwann cell": "schwann",
+        "pancreatic epsilon cell": "epsilon",
+        "type b pancreatic cell": "beta",
+        "native cell": None,   # exclude ambiguous
     }
     col = CELL_TYPE_COL
-    if col not in adata.obs.columns:
-        # Try common alternative names
-        for alt in ["celltype", "cell_type1", "CellType", "Celltype"]:
-            if alt in adata.obs.columns:
-                adata.obs[col] = adata.obs[alt]
-                break
     adata.obs[col] = adata.obs[col].astype(str).str.lower().str.strip()
     adata.obs[col] = adata.obs[col].map(lambda x: mapping.get(x, x))
-    # Remove cells with unmapped/rare types
-    valid = adata.obs[col].isin(mapping.values())
-    print(f"  Removed {(~valid).sum()} cells with unmapped cell types")
+    valid = adata.obs[col].notna() & adata.obs[col].ne("unknown")
+    removed = (~valid).sum()
+    if removed:
+        print(f"  Removed {removed} cells with unmapped/ambiguous types")
     return adata[valid].copy()
 
 
@@ -140,6 +149,12 @@ def load_pancreas_splits():
             f"Dataset not found at {combined_path}. Run `uv run prepare.py` first."
         )
     adata = sc.read_h5ad(combined_path)
+
+    # Remove rare cell types that can't be stratified (need ≥ 5 members)
+    ct_counts = adata.obs[CELL_TYPE_COL].value_counts()
+    valid_cts = ct_counts[ct_counts >= 5].index
+    adata = adata[adata.obs[CELL_TYPE_COL].isin(valid_cts)].copy()
+
     labels = adata.obs[CELL_TYPE_COL].values
 
     # Stratified split: train/val/test
