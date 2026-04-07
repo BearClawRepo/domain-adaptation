@@ -22,8 +22,8 @@ from prepare import (
 # Experiment Configuration (edit these)
 # ---------------------------------------------------------------------------
 
-MODEL_NAME  = "hvg_baseline"          # "hvg_baseline" | "geneformer_v2_104m" | "scgpt" | "scfoundation"
-METHOD_NAME = "mlp"                   # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt"
+MODEL_NAME  = "geneformer_v2_104m"    # "hvg_baseline" | "geneformer_v2_104m" | "scgpt" | "scfoundation"
+METHOD_NAME = "linear_probe"          # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt"
 
 # Hyperparameters
 LEARNING_RATE   = 1e-3
@@ -209,11 +209,129 @@ def run_mlp():
 # Method: Geneformer V2-104M linear probe
 # ---------------------------------------------------------------------------
 
+def _geneformer_tokenize(adata, token_dict, pad_id=0, cls_id=2, eos_id=3,
+                          max_len=2048, batch_size=512):
+    """
+    Rank genes by log-normalized expression per cell → Geneformer token sequences.
+    Returns list of token ID arrays (variable length, up to max_len genes + CLS/EOS).
+    Works with log-normalized h5ad (no raw counts needed).
+    """
+    gene_ids = np.array(adata.var_names)
+    valid_idx = np.where([g in token_dict for g in gene_ids])[0]
+    valid_tokens = np.array([token_dict[gene_ids[i]] for i in valid_idx])
+
+    X = adata[:, valid_idx].X
+    if sp.issparse(X):
+        X = X.toarray()
+
+    sequences = []
+    for i in range(X.shape[0]):
+        expr = X[i]
+        nonzero = np.where(expr > 0)[0]
+        if len(nonzero) == 0:
+            sequences.append(np.array([cls_id, eos_id], dtype=np.int64))
+            continue
+        order = nonzero[np.argsort(-expr[nonzero])]
+        genes = valid_tokens[order[:max_len - 2]]  # reserve CLS + EOS
+        seq = np.concatenate([[cls_id], genes, [eos_id]])
+        sequences.append(seq.astype(np.int64))
+    return sequences
+
+
+def _geneformer_embed(sequences, model, pad_id=0, batch_size=64, max_len=2048):
+    """
+    Forward pass sequences through Geneformer, extract [CLS] (position 0) embeddings.
+    """
+    model.eval()
+    embeddings = []
+    for i in range(0, len(sequences), batch_size):
+        batch = sequences[i:i + batch_size]
+        lengths = [len(s) for s in batch]
+        L = min(max(lengths), max_len)
+        input_ids = torch.full((len(batch), L), pad_id, dtype=torch.long)
+        attention_mask = torch.zeros((len(batch), L), dtype=torch.long)
+        for j, seq in enumerate(batch):
+            n = min(len(seq), L)
+            input_ids[j, :n] = torch.tensor(seq[:n])
+            attention_mask[j, :n] = 1
+
+        with torch.no_grad():
+            out = model(
+                input_ids=input_ids.to(device),
+                attention_mask=attention_mask.to(device),
+            )
+        cls_emb = out.last_hidden_state[:, 0, :].cpu().float().numpy()
+        embeddings.append(cls_emb)
+        if (i // batch_size) % 10 == 0:
+            print(f"  Embedded {i + len(batch)}/{len(sequences)} cells")
+    return np.vstack(embeddings)
+
+
 def run_geneformer_linear_probe():
     """
-    Geneformer V2-104M: freeze backbone, extract [CLS] embeddings, train linear head.
+    Geneformer V2-104M: freeze backbone, extract [CLS] embeddings, train logistic regression.
     """
-    raise NotImplementedError("Geneformer linear probe — implement in Exp02")
+    import pickle
+    from transformers import BertModel, BertConfig
+    from pathlib import Path
+
+    model_dir = MODEL_DIR / "Geneformer-V2-104M"
+    tok_dict_path = (Path(__file__).parent / ".venv/lib/python3.10/site-packages/geneformer"
+                     / "token_dictionary_gc104M.pkl")
+
+    print("Loading token dictionary...")
+    with open(tok_dict_path, "rb") as f:
+        token_dict = pickle.load(f)
+    print(f"Token dict: {len(token_dict)} entries")
+
+    print("Loading Geneformer V2-104M...")
+    config = BertConfig.from_pretrained(str(model_dir))
+    gf_model = BertModel.from_pretrained(str(model_dir), config=config).to(device)
+    gf_model.eval()
+    n_params = sum(p.numel() for p in gf_model.parameters())
+    print(f"Model: {n_params:,} params")
+
+    print("Tokenizing train cells...")
+    t0 = time.time()
+    train_seqs = _geneformer_tokenize(train_adata, token_dict, max_len=512)
+    val_seqs   = _geneformer_tokenize(val_adata,   token_dict, max_len=512)
+    test_seqs  = _geneformer_tokenize(test_adata,  token_dict, max_len=512)
+    seq_lens = [len(s) for s in train_seqs]
+    print(f"Seq len: mean={np.mean(seq_lens):.0f}, max={np.max(seq_lens)}")
+
+    print("Extracting train embeddings...")
+    X_train_emb = _geneformer_embed(train_seqs, gf_model, batch_size=16, max_len=512)
+    print("Extracting val embeddings...")
+    X_val_emb   = _geneformer_embed(val_seqs,   gf_model, batch_size=16, max_len=512)
+    print("Extracting test embeddings...")
+    X_test_emb  = _geneformer_embed(test_seqs,  gf_model, batch_size=16, max_len=512)
+    print(f"Embedding shape: {X_train_emb.shape}")
+    embed_time = (time.time() - t0) / 60
+    print(f"Embedding time: {embed_time:.1f} min")
+
+    print("Training logistic regression on [CLS] embeddings...")
+    clf = LogisticRegression(
+        max_iter=LR_MAX_ITER,
+        C=1.0,
+        solver="saga",
+        multi_class="multinomial",
+        n_jobs=-1,
+        random_state=42,
+        verbose=1,
+    )
+    t1 = time.time()
+    clf.fit(X_train_emb, y_train)
+    training_minutes = (time.time() - t0) / 60
+
+    val_preds  = clf.predict(X_val_emb)
+    test_preds = clf.predict(X_test_emb)
+    val_f1  = evaluate_macro_f1(y_val, val_preds)
+    macro_f1 = evaluate_macro_f1(y_test, test_preds)
+    accuracy = evaluate_accuracy(y_test, test_preds)
+    print(f"Val macro F1: {val_f1:.4f}")
+
+    n_trainable = clf.coef_.size + clf.intercept_.size
+    return macro_f1, accuracy, training_minutes, n_trainable
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +342,7 @@ RUNNERS = {
     ("hvg_baseline",       "logistic_regression"): run_logistic_regression,
     ("hvg_baseline",       "mlp"):                 run_mlp,
     ("geneformer_v2_104m", "linear_probe"):        run_geneformer_linear_probe,
+    ("geneformer_v2_104m", "lora"):                lambda: (_ for _ in ()).throw(NotImplementedError("Exp04")),
 }
 
 key = (MODEL_NAME, METHOD_NAME)
