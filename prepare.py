@@ -120,8 +120,9 @@ def download_pancreas_data():
 
 
 def _harmonize_cell_types(adata):
-    """Map CL ontology cell type names to short labels."""
+    """Map CL ontology cell type names to short labels (covers 2025 census terms)."""
     mapping = {
+        # Standard names
         "pancreatic alpha cell": "alpha",
         "pancreatic beta cell": "beta",
         "pancreatic delta cell": "delta",
@@ -137,7 +138,50 @@ def _harmonize_cell_types(adata):
         "schwann cell": "schwann",
         "pancreatic epsilon cell": "epsilon",
         "type b pancreatic cell": "beta",
-        "native cell": None,   # exclude ambiguous
+        # 2025 CZ CELLxGENE Census CL terms
+        "pancreatic a cell": "alpha",
+        "pancreatic b cell": "beta",
+        "pancreatic d cell": "delta",
+        "acinar cell": "acinar",
+        "pp cell": "gamma",
+        "type a enteroendocrine cell": "alpha",  # glucagon-secreting
+        "type d enteroendocrine cell": "delta",  # somatostatin-secreting
+        "pancreatic endocrine cell": None,       # ambiguous
+        "endocrine cell": None,                  # ambiguous
+        "stromal cell": "stellate",              # fibroblast-like stroma ≈ stellate
+        "glial cell": "schwann",                 # peripheral glia ≈ schwann
+        "innate lymphoid cell": "t_cell",        # ILC ≈ lymphoid
+        "cd8-positive, alpha-beta t cell": "t_cell",
+        "cd4-positive, alpha-beta t cell": "t_cell",
+        "b cell": None,                          # exclude non-pancreas
+        "plasma cell": None,
+        "myeloid cell": "macrophage",
+        "classical monocyte": "macrophage",
+        "intermediate monocyte": "macrophage",
+        "monocyte": "macrophage",
+        "dendritic cell": "macrophage",
+        "natural killer cell": "t_cell",
+        "neutrophil": None,                      # rare, exclude
+        "leukocyte": None,                       # ambiguous
+        "erythroblast": None,                    # exclude hematopoietic
+        "erythroid lineage cell": None,
+        "erythroid progenitor cell": None,
+        "cord blood hematopoietic stem cell": None,
+        "mesenchymal cell": "stellate",
+        "mesenchymal stem cell": "stellate",
+        "fibroblast": "stellate",
+        "smooth muscle cell": "stellate",
+        "hepatic stellate cell": "stellate",
+        "mesothelial cell": None,
+        "enterocyte": None,                      # intestinal, exclude
+        "enteric neuron": None,
+        "neuron": None,
+        "epithelial cell of exocrine pancreas": "ductal",
+        "epithelial cell of pancreas": "ductal",
+        "epithelial cell": None,                 # too broad
+        "endothelial cell of vascular tree": "endothelial",
+        "endothelial cell of lymphatic vessel": "endothelial",
+        "native cell": None,                     # ambiguous
     }
     col = CELL_TYPE_COL
     adata.obs[col] = adata.obs[col].astype(str).str.lower().str.strip()

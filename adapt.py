@@ -22,8 +22,8 @@ from prepare import (
 # Experiment Configuration (edit these)
 # ---------------------------------------------------------------------------
 
-MODEL_NAME  = "geneformer_v2_104m"    # "hvg_baseline" | "geneformer_v2_104m" | "scgpt" | "scfoundation"
-METHOD_NAME = "lora"                  # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt"
+MODEL_NAME  = "hvg_baseline"          # "hvg_baseline" | "geneformer_v2_104m" | "scgpt" | "scfoundation"
+METHOD_NAME = "harmony_mlp"           # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt" | "dann" | "harmony_mlp"
 
 # Hyperparameters
 LEARNING_RATE   = 1e-3
@@ -202,6 +202,294 @@ def run_mlp():
     macro_f1 = evaluate_macro_f1(y_test, test_preds)
     accuracy  = evaluate_accuracy(y_test, test_preds)
     n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    return macro_f1, accuracy, training_minutes, n_trainable
+
+
+# ---------------------------------------------------------------------------
+# Method: HVG + Harmony batch correction + MLP
+# ---------------------------------------------------------------------------
+
+def run_harmony_mlp():
+    """
+    Harmony PCA batch correction on HVG features, then MLP classifier.
+    Harmony is the de-facto scRNA-seq batch correction standard.
+    """
+    import harmonypy as hm
+
+    X_train_np = get_hvg_features(train_adata)
+    X_val_np   = get_hvg_features(val_adata)
+    X_test_np  = get_hvg_features(test_adata)
+
+    # Harmony operates on PCA-reduced features (standard: 50 PCs)
+    from sklearn.decomposition import PCA
+    from sklearn.preprocessing import StandardScaler
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train_np)
+    X_val_scaled   = scaler.transform(X_val_np)
+    X_test_scaled  = scaler.transform(X_test_np)
+    # Clip extreme values to avoid overflow
+    X_train_scaled = np.clip(X_train_scaled, -10, 10)
+    X_val_scaled   = np.clip(X_val_scaled,   -10, 10)
+    X_test_scaled  = np.clip(X_test_scaled,  -10, 10)
+    pca = PCA(n_components=50, random_state=42)
+    X_train_pca = pca.fit_transform(X_train_scaled)
+    X_val_pca   = pca.transform(X_val_scaled)
+    X_test_pca  = pca.transform(X_test_scaled)
+
+    # Combine all splits for Harmony (it corrects all data together)
+    import pandas as pd
+    n_tr, n_va, n_te = len(X_train_pca), len(X_val_pca), len(X_test_pca)
+    X_all = np.vstack([X_train_pca, X_val_pca, X_test_pca])
+    batch_all = np.concatenate([
+        train_adata.obs["batch"].values,
+        val_adata.obs["batch"].values,
+        test_adata.obs["batch"].values,
+    ])
+    meta = pd.DataFrame({"batch": batch_all})
+
+    print("Running Harmony batch correction...")
+    t0 = time.time()
+    ho = hm.run_harmony(X_all, meta, "batch", max_iter_harmony=20, random_state=42)
+    # harmonypy 0.2: Z_corr shape is (n_cells, n_features) — no transpose needed
+    Zc = ho.Z_corr
+    if Zc.shape[0] < Zc.shape[1]:  # (n_features, n_cells) → transpose
+        Zc = Zc.T
+    X_corrected = np.nan_to_num(Zc, nan=0.0)  # (n_cells, 50)
+    print(f"Harmony done in {(time.time()-t0)/60:.1f} min")
+    print(f"Corrected shape: {X_corrected.shape}, NaN: {np.isnan(X_corrected).sum()}")
+
+    X_train_corr = torch.tensor(X_corrected[:n_tr].astype(np.float32))
+    X_val_corr   = torch.tensor(X_corrected[n_tr:n_tr+n_va].astype(np.float32))
+    X_test_corr  = torch.tensor(X_corrected[n_tr+n_va:].astype(np.float32))
+    print(f"Train: {X_train_corr.shape}, Val: {X_val_corr.shape}, Test: {X_test_corr.shape}")
+
+    input_dim = X_train_corr.shape[1]  # 50 PCs
+    model = MLP(input_dim, hidden_dim=256, n_classes=n_classes, dropout=0.1).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
+    criterion = nn.CrossEntropyLoss()
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=MAX_EPOCHS)
+
+    y_train_t = torch.tensor(y_train, dtype=torch.long)
+    y_val_t   = torch.tensor(y_val,   dtype=torch.long)
+
+    best_val_f1, best_state = 0.0, None
+
+    for epoch in range(MAX_EPOCHS):
+        if time.time() - t0 > time_budget_seconds:
+            print(f"Time budget reached at epoch {epoch}")
+            break
+
+        model.train()
+        perm = torch.randperm(len(X_train_corr))
+        total_loss = 0.0
+        for i in range(0, len(X_train_corr), BATCH_SIZE):
+            idx = perm[i:i+BATCH_SIZE]
+            xb = X_train_corr[idx].to(device)
+            yb = y_train_t[idx].to(device)
+            optimizer.zero_grad()
+            loss = criterion(model(xb), yb)
+            loss.backward()
+            optimizer.step()
+            total_loss += loss.item()
+        scheduler.step()
+
+        model.eval()
+        with torch.no_grad():
+            val_preds = model(X_val_corr.to(device)).argmax(dim=-1).cpu().numpy()
+        val_f1 = evaluate_macro_f1(y_val, val_preds)
+
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            best_state  = {k: v.clone() for k, v in model.state_dict().items()}
+
+        if epoch % 20 == 0:
+            print(f"Epoch {epoch:3d} | loss: {total_loss/(len(X_train_corr)//BATCH_SIZE+1):.4f} | val_f1: {val_f1:.4f}")
+
+    model.load_state_dict(best_state)
+    model.eval()
+    with torch.no_grad():
+        test_preds = model(X_test_corr.to(device)).argmax(dim=-1).cpu().numpy()
+
+    training_minutes = (time.time() - t0) / 60
+    macro_f1 = evaluate_macro_f1(y_test, test_preds)
+    accuracy  = evaluate_accuracy(y_test, test_preds)
+    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Best val F1: {best_val_f1:.4f}")
+    return macro_f1, accuracy, training_minutes, n_trainable
+
+
+# ---------------------------------------------------------------------------
+# Method: HVG + DANN (Domain-Adversarial Neural Network)
+# Novel contribution: adversarial batch-effect removal for scRNA-seq
+# ---------------------------------------------------------------------------
+
+class GradientReversal(torch.autograd.Function):
+    """Gradient reversal layer: forward=identity, backward=negate × lambda."""
+    @staticmethod
+    def forward(ctx, x, lam):
+        ctx.save_for_backward(torch.tensor(lam))
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        lam, = ctx.saved_tensors
+        return -lam * grad_output, None
+
+
+class DANN(nn.Module):
+    """
+    Class-Conditional Domain-Adversarial Neural Network for scRNA-seq.
+    Shared encoder → cell type classifier + class-conditioned batch discriminator.
+    The batch discriminator is conditioned on the cell type label, ensuring we only
+    remove batch effects *within* the same cell type — preserving class-discriminative signal.
+    """
+    def __init__(self, input_dim, hidden_dim, n_classes, n_batches, dropout=0.2):
+        super().__init__()
+        enc_dim = hidden_dim // 2
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, enc_dim),
+            nn.BatchNorm1d(enc_dim),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+        )
+        self.cell_type_head = nn.Linear(enc_dim, n_classes)
+        # Batch discriminator takes (z ‖ cell_type_one_hot) — class-conditional
+        self.batch_head = nn.Sequential(
+            nn.Linear(enc_dim + n_classes, enc_dim // 2),
+            nn.ReLU(),
+            nn.Linear(enc_dim // 2, n_batches),
+        )
+        self.n_classes = n_classes
+
+    def forward(self, x, y_onehot, lam=1.0):
+        z = self.encoder(x)
+        cell_logits = self.cell_type_head(z)
+        # Condition batch discriminator on cell type (detached — no CT gradient)
+        z_rev = GradientReversal.apply(z, lam)
+        batch_input = torch.cat([z_rev, y_onehot], dim=-1)
+        batch_logits = self.batch_head(batch_input)
+        return cell_logits, batch_logits
+
+    def encode(self, x):
+        return self.encoder(x)
+
+
+def run_dann():
+    """
+    HVG + DANN: adversarially removes batch effects while classifying cell types.
+    Novel method: gradient-reversal adversarial training on scRNA-seq batch labels.
+    """
+    from sklearn.preprocessing import LabelEncoder as LE
+
+    X_train, X_val, X_test = get_hvg_tensors()
+    input_dim = X_train.shape[1]
+
+    # Encode batch labels
+    batch_encoder = LE()
+    b_train = batch_encoder.fit_transform(train_adata.obs["batch"])
+    b_val   = batch_encoder.transform(val_adata.obs["batch"])
+    n_batches = len(batch_encoder.classes_)
+    print(f"Batches: {n_batches}, Cell types: {n_classes}")
+
+    b_train_t = torch.tensor(b_train, dtype=torch.long)
+    y_train_t = torch.tensor(y_train, dtype=torch.long)
+    y_val_t   = torch.tensor(y_val,   dtype=torch.long)
+
+    DANN_EPOCHS = 200  # more epochs to let class-conditional adversarial converge
+    model = DANN(input_dim, hidden_dim=512, n_classes=n_classes,
+                 n_batches=n_batches, dropout=0.2).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
+    ct_criterion    = nn.CrossEntropyLoss()
+    batch_criterion = nn.CrossEntropyLoss()
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=DANN_EPOCHS)
+
+    def to_onehot(labels, n_classes):
+        oh = torch.zeros(len(labels), n_classes)
+        oh[torch.arange(len(labels)), labels] = 1.0
+        return oh
+
+    best_val_f1, best_state = 0.0, None
+    t0 = time.time()
+
+    for epoch in range(DANN_EPOCHS):
+        if time.time() - t0 > time_budget_seconds:
+            print(f"Time budget reached at epoch {epoch}")
+            break
+
+        # Anneal lambda: ramp from 0 → 0.5 (cap prevents overconfident adversarial)
+        p = epoch / DANN_EPOCHS
+        lam = min(0.5, 2.0 / (1.0 + np.exp(-10 * p)) - 1.0)
+
+        model.train()
+        perm = torch.randperm(len(X_train))
+        total_ct_loss = total_batch_loss = 0.0
+        n_batches_step = max(1, len(X_train) // BATCH_SIZE)
+
+        for i in range(0, len(X_train), BATCH_SIZE):
+            idx = perm[i:i + BATCH_SIZE]
+            xb  = X_train[idx].to(device)
+            yb  = y_train_t[idx].to(device)
+            bb  = b_train_t[idx].to(device)
+            # Condition batch discriminator on true cell type labels (one-hot)
+            yb_oh = to_onehot(y_train_t[idx], n_classes).to(device)
+
+            optimizer.zero_grad()
+            ct_logits, batch_logits = model(xb, yb_oh, lam=lam)
+            ct_loss    = ct_criterion(ct_logits, yb)
+            batch_loss = batch_criterion(batch_logits, bb)
+            loss = ct_loss + 0.3 * batch_loss
+            loss.backward()
+            optimizer.step()
+            total_ct_loss    += ct_loss.item()
+            total_batch_loss += batch_loss.item()
+
+        scheduler.step()
+
+        model.eval()
+        with torch.no_grad():
+            # At test time: use predicted class for conditioning
+            val_x = X_val.to(device)
+            ct_logits_v, _ = model(val_x,
+                                   to_onehot(torch.zeros(len(val_x), dtype=torch.long),
+                                             n_classes).to(device), lam=0.0)
+            # Re-run with predicted labels (self-conditioning)
+            pred_labels = ct_logits_v.argmax(dim=-1).cpu()
+            yv_oh = to_onehot(pred_labels, n_classes).to(device)
+            val_ct_logits, _ = model(val_x, yv_oh, lam=0.0)
+            val_preds = val_ct_logits.argmax(dim=-1).cpu().numpy()
+        val_f1 = evaluate_macro_f1(y_val, val_preds)
+
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            best_state  = {k: v.clone() for k, v in model.state_dict().items()}
+
+        if epoch % 10 == 0:
+            print(f"Epoch {epoch:3d} | ct_loss: {total_ct_loss/n_batches_step:.4f} | "
+                  f"batch_loss: {total_batch_loss/n_batches_step:.4f} | "
+                  f"val_f1: {val_f1:.4f} | lam: {lam:.3f}")
+
+    model.load_state_dict(best_state)
+    model.eval()
+    with torch.no_grad():
+        test_x = X_test.to(device)
+        # Self-conditioning: first pass to get predictions, second pass with predicted labels
+        ct_logits_t, _ = model(test_x,
+                               to_onehot(torch.zeros(len(test_x), dtype=torch.long),
+                                         n_classes).to(device), lam=0.0)
+        pred_labels = ct_logits_t.argmax(dim=-1).cpu()
+        yt_oh = to_onehot(pred_labels, n_classes).to(device)
+        test_ct_logits, _ = model(test_x, yt_oh, lam=0.0)
+        test_preds = test_ct_logits.argmax(dim=-1).cpu().numpy()
+
+    training_minutes = (time.time() - t0) / 60
+    macro_f1 = evaluate_macro_f1(y_test, test_preds)
+    accuracy  = evaluate_accuracy(y_test, test_preds)
+    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Best val F1: {best_val_f1:.4f}")
     return macro_f1, accuracy, training_minutes, n_trainable
 
 
@@ -532,6 +820,8 @@ def run_geneformer_lora():
 RUNNERS = {
     ("hvg_baseline",       "logistic_regression"): run_logistic_regression,
     ("hvg_baseline",       "mlp"):                 run_mlp,
+    ("hvg_baseline",       "dann"):                run_dann,
+    ("hvg_baseline",       "harmony_mlp"):         run_harmony_mlp,
     ("geneformer_v2_104m", "linear_probe"):        run_geneformer_linear_probe,
     ("geneformer_v2_104m", "lora"):                run_geneformer_lora,
 }

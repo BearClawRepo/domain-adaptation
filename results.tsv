@@ -1,5 +1,14 @@
 commit	macro_f1	model	method	description
-5f993d4	0.764835	hvg_baseline	logistic_regression	HVG+LR baseline (no foundation model; 43K cells, 3K HVG, 20+ classes)
-e1e14d4	0.780296	hvg_baseline	mlp	HVG+MLP 512-dim, 100 epochs, cosine LR; slightly better than LR
-eac9de1	0.728683	geneformer_v2_104m	linear_probe	Frozen GF-V2-104M [CLS] emb → LR; log-norm tokenization, seq_len=512; below baselines (discard)
-NEXT	0.755390	geneformer_v2_104m	linear_probe	Frozen GF-V2-104M [CLS] emb → LR; raw-count tokenization, seq_len=256; 26 min; still below HVG-MLP
+# --- Phase 1: poor cell type labels (52 classes, incomplete harmonization) ---
+5f993d4	0.764835	hvg_baseline	logistic_regression	52-class data; HVG+LR baseline
+e1e14d4	0.780296	hvg_baseline	mlp	52-class data; HVG+MLP
+eac9de1	0.728683	geneformer_v2_104m	linear_probe	52-class; GF LP, log-norm tokenization (discard — bad data)
+0f60fea	0.755390	geneformer_v2_104m	linear_probe	52-class; GF LP, raw-count tokenization (discard — bad data)
+# --- Phase 2: fixed cell type labels (13 classes, standard pancreas benchmark) ---
+NEXT	0.880911	hvg_baseline	logistic_regression	13-class; HVG+LR; 33 min (LR not converged)
+NEXT	0.888340	hvg_baseline	mlp	13-class; HVG+MLP 512-dim, 100 epochs, cosine LR
+NEXT	0.877936	hvg_baseline	dann	13-class; DANN λ=1.0 unconditional; worse than MLP (adversarial hurts)
+NEXT	0.882446	hvg_baseline	dann	13-class; DANN λ≤0.5 unconditional; still below MLP
+NEXT	0.887855	hvg_baseline	dann	13-class; class-conditional DANN λ≤0.5 100 epochs; matches MLP
+NEXT	0.884560	hvg_baseline	dann	13-class; class-conditional DANN 200 epochs; still below MLP
+NEXT	0.911970	hvg_baseline	harmony_mlp	13-class; Harmony(50PC)+MLP; NEW BEST (+2.4% over MLP)
