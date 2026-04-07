@@ -22,8 +22,8 @@ from prepare import (
 # Experiment Configuration (edit these)
 # ---------------------------------------------------------------------------
 
-MODEL_NAME  = "hvg_baseline"          # "hvg_baseline" | "geneformer_v2_104m" | "scgpt" | "scfoundation"
-METHOD_NAME = "harmony_mlp"           # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt" | "dann" | "harmony_mlp"
+MODEL_NAME  = "geneformer_v2_104m"    # "hvg_baseline" | "geneformer_v2_104m" | "scgpt" | "scfoundation"
+METHOD_NAME = "linear_probe"          # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt" | "dann" | "harmony_mlp"
 
 # Hyperparameters
 LEARNING_RATE   = 1e-3
@@ -264,17 +264,18 @@ def run_harmony_mlp():
     print(f"Train: {X_train_corr.shape}, Val: {X_val_corr.shape}, Test: {X_test_corr.shape}")
 
     input_dim = X_train_corr.shape[1]  # 50 PCs
+    HARMONY_EPOCHS = 100
     model = MLP(input_dim, hidden_dim=256, n_classes=n_classes, dropout=0.1).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
     criterion = nn.CrossEntropyLoss()
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=MAX_EPOCHS)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=HARMONY_EPOCHS)
 
     y_train_t = torch.tensor(y_train, dtype=torch.long)
     y_val_t   = torch.tensor(y_val,   dtype=torch.long)
 
     best_val_f1, best_state = 0.0, None
 
-    for epoch in range(MAX_EPOCHS):
+    for epoch in range(HARMONY_EPOCHS):
         if time.time() - t0 > time_budget_seconds:
             print(f"Time budget reached at epoch {epoch}")
             break
