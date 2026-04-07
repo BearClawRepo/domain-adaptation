@@ -23,7 +23,7 @@ from prepare import (
 # ---------------------------------------------------------------------------
 
 MODEL_NAME  = "geneformer_v2_104m"    # "hvg_baseline" | "geneformer_v2_104m" | "scgpt" | "scfoundation"
-METHOD_NAME = "linear_probe"          # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt"
+METHOD_NAME = "lora"                  # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt"
 
 # Hyperparameters
 LEARNING_RATE   = 1e-3
@@ -209,30 +209,63 @@ def run_mlp():
 # Method: Geneformer V2-104M linear probe
 # ---------------------------------------------------------------------------
 
-def _geneformer_tokenize(adata, token_dict, pad_id=0, cls_id=2, eos_id=3,
-                          max_len=2048, batch_size=512):
+def _load_raw_splits():
     """
-    Rank genes by log-normalized expression per cell → Geneformer token sequences.
-    Returns list of token ID arrays (variable length, up to max_len genes + CLS/EOS).
-    Works with log-normalized h5ad (no raw counts needed).
+    Load raw-count AnnData and return splits aligned with train/val/test indices.
+    Uses the same cell filtering as load_pancreas_splits().
     """
-    gene_ids = np.array(adata.var_names)
-    valid_idx = np.where([g in token_dict for g in gene_ids])[0]
-    valid_tokens = np.array([token_dict[gene_ids[i]] for i in valid_idx])
+    import scanpy as sc_
+    from sklearn.model_selection import train_test_split as tts
+    from prepare import RANDOM_SEED, TEST_FRACTION, VAL_FRACTION, DATA_DIR as _DATA_DIR
 
-    X = adata[:, valid_idx].X
+    raw_path = _DATA_DIR / "pancreas_raw.h5ad"
+    adata_raw = sc_.read_h5ad(raw_path)
+
+    # Mirror the rare-type filter from load_pancreas_splits
+    from prepare import CELL_TYPE_COL as _CTCOL
+    ct_counts = adata_raw.obs[_CTCOL].value_counts()
+    valid_cts = ct_counts[ct_counts >= 5].index
+    adata_raw = adata_raw[adata_raw.obs[_CTCOL].isin(valid_cts)].copy()
+
+    labels = adata_raw.obs[_CTCOL].values
+    idx = np.arange(len(adata_raw))
+    idx_trainval, idx_test = tts(idx, test_size=TEST_FRACTION, stratify=labels, random_state=RANDOM_SEED)
+    labels_tv = labels[idx_trainval]
+    idx_train, idx_val = tts(idx_trainval, test_size=VAL_FRACTION / (1 - TEST_FRACTION),
+                             stratify=labels_tv, random_state=RANDOM_SEED)
+    return adata_raw[idx_train], adata_raw[idx_val], adata_raw[idx_test]
+
+
+def _geneformer_tokenize(adata_raw, token_dict, gene_median_dict,
+                          cls_id=2, eos_id=3, max_len=2048, target_sum=1e4):
+    """
+    Proper Geneformer tokenization: normalize raw counts by cell total and gene median,
+    rank genes by normalized expression, return token ID sequences.
+    """
+    gene_ids = np.array(adata_raw.var_names)  # Ensembl IDs
+    valid_mask = np.array([g in token_dict and g in gene_median_dict for g in gene_ids])
+    valid_idx = np.where(valid_mask)[0]
+    valid_tokens = np.array([token_dict[gene_ids[i]] for i in valid_idx])
+    valid_medians = np.array([gene_median_dict[gene_ids[i]] for i in valid_idx])
+
+    X = adata_raw[:, valid_idx].X
     if sp.issparse(X):
         X = X.toarray()
 
+    n_counts = adata_raw.obs["n_counts"].values  # total raw counts per cell
+
     sequences = []
     for i in range(X.shape[0]):
-        expr = X[i]
-        nonzero = np.where(expr > 0)[0]
+        raw_expr = X[i]
+        nc = max(n_counts[i], 1.0)
+        nonzero = np.where(raw_expr > 0)[0]
         if len(nonzero) == 0:
             sequences.append(np.array([cls_id, eos_id], dtype=np.int64))
             continue
-        order = nonzero[np.argsort(-expr[nonzero])]
-        genes = valid_tokens[order[:max_len - 2]]  # reserve CLS + EOS
+        norm_expr = raw_expr[nonzero] / nc * target_sum / valid_medians[nonzero]
+        toks = valid_tokens[nonzero]
+        order = np.argsort(-norm_expr)
+        genes = toks[order[:max_len - 2]]
         seq = np.concatenate([[cls_id], genes, [eos_id]])
         sequences.append(seq.astype(np.int64))
     return sequences
@@ -267,22 +300,32 @@ def _geneformer_embed(sequences, model, pad_id=0, batch_size=64, max_len=2048):
     return np.vstack(embeddings)
 
 
+def _load_geneformer_dicts():
+    """Load Geneformer token and gene median dictionaries."""
+    import pickle
+    from pathlib import Path
+    gf_pkg = Path(__file__).parent / ".venv/lib/python3.10/site-packages/geneformer"
+    with open(gf_pkg / "token_dictionary_gc104M.pkl", "rb") as f:
+        token_dict = pickle.load(f)
+    with open(gf_pkg / "gene_median_dictionary_gc104M.pkl", "rb") as f:
+        gene_median_dict = pickle.load(f)
+    return token_dict, gene_median_dict
+
+
 def run_geneformer_linear_probe():
     """
     Geneformer V2-104M: freeze backbone, extract [CLS] embeddings, train logistic regression.
+    Uses proper raw-count tokenization.
     """
-    import pickle
     from transformers import BertModel, BertConfig
-    from pathlib import Path
 
     model_dir = MODEL_DIR / "Geneformer-V2-104M"
-    tok_dict_path = (Path(__file__).parent / ".venv/lib/python3.10/site-packages/geneformer"
-                     / "token_dictionary_gc104M.pkl")
-
-    print("Loading token dictionary...")
-    with open(tok_dict_path, "rb") as f:
-        token_dict = pickle.load(f)
+    print("Loading token/median dictionaries...")
+    token_dict, gene_median_dict = _load_geneformer_dicts()
     print(f"Token dict: {len(token_dict)} entries")
+
+    print("Loading raw-count splits for proper tokenization...")
+    raw_train, raw_val, raw_test = _load_raw_splits()
 
     print("Loading Geneformer V2-104M...")
     config = BertConfig.from_pretrained(str(model_dir))
@@ -291,27 +334,31 @@ def run_geneformer_linear_probe():
     n_params = sum(p.numel() for p in gf_model.parameters())
     print(f"Model: {n_params:,} params")
 
-    print("Tokenizing train cells...")
+    SEQ_LEN = 256
+    print(f"Tokenizing cells (seq_len={SEQ_LEN})...")
     t0 = time.time()
-    train_seqs = _geneformer_tokenize(train_adata, token_dict, max_len=512)
-    val_seqs   = _geneformer_tokenize(val_adata,   token_dict, max_len=512)
-    test_seqs  = _geneformer_tokenize(test_adata,  token_dict, max_len=512)
+    train_seqs = _geneformer_tokenize(raw_train, token_dict, gene_median_dict, max_len=SEQ_LEN)
+    val_seqs   = _geneformer_tokenize(raw_val,   token_dict, gene_median_dict, max_len=SEQ_LEN)
+    test_seqs  = _geneformer_tokenize(raw_test,  token_dict, gene_median_dict, max_len=SEQ_LEN)
     seq_lens = [len(s) for s in train_seqs]
     print(f"Seq len: mean={np.mean(seq_lens):.0f}, max={np.max(seq_lens)}")
 
     print("Extracting train embeddings...")
-    X_train_emb = _geneformer_embed(train_seqs, gf_model, batch_size=16, max_len=512)
+    X_train_emb = _geneformer_embed(train_seqs, gf_model, batch_size=32, max_len=SEQ_LEN)
     print("Extracting val embeddings...")
-    X_val_emb   = _geneformer_embed(val_seqs,   gf_model, batch_size=16, max_len=512)
+    X_val_emb   = _geneformer_embed(val_seqs,   gf_model, batch_size=32, max_len=SEQ_LEN)
     print("Extracting test embeddings...")
-    X_test_emb  = _geneformer_embed(test_seqs,  gf_model, batch_size=16, max_len=512)
+    X_test_emb  = _geneformer_embed(test_seqs,  gf_model, batch_size=32, max_len=SEQ_LEN)
     print(f"Embedding shape: {X_train_emb.shape}")
     embed_time = (time.time() - t0) / 60
     print(f"Embedding time: {embed_time:.1f} min")
 
     print("Training logistic regression on [CLS] embeddings...")
+    remaining_sec = time_budget_seconds - (time.time() - t0)
+    lr_iter = min(LR_MAX_ITER, max(100, int(remaining_sec / 2)))  # cap to remaining budget
+    print(f"  LR max_iter={lr_iter} ({remaining_sec/60:.1f} min remaining)")
     clf = LogisticRegression(
-        max_iter=LR_MAX_ITER,
+        max_iter=lr_iter,
         C=1.0,
         solver="saga",
         multi_class="multinomial",
@@ -319,7 +366,6 @@ def run_geneformer_linear_probe():
         random_state=42,
         verbose=1,
     )
-    t1 = time.time()
     clf.fit(X_train_emb, y_train)
     training_minutes = (time.time() - t0) / 60
 
@@ -335,6 +381,151 @@ def run_geneformer_linear_probe():
 
 
 # ---------------------------------------------------------------------------
+# Method: Geneformer V2-104M LoRA fine-tuning
+# ---------------------------------------------------------------------------
+
+class GeneformerClassifier(nn.Module):
+    """BERT backbone (with LoRA) + classification head."""
+    def __init__(self, bert_model, hidden_size, n_classes):
+        super().__init__()
+        self.bert = bert_model
+        self.classifier = nn.Linear(hidden_size, n_classes)
+
+    def forward(self, input_ids, attention_mask):
+        out = self.bert(input_ids=input_ids, attention_mask=attention_mask)
+        cls_emb = out.last_hidden_state[:, 0, :]
+        return self.classifier(cls_emb)
+
+
+def run_geneformer_lora():
+    """
+    Geneformer V2-104M + LoRA: fine-tune low-rank adapters + classification head.
+    Uses proper raw-count tokenization.
+    """
+    from transformers import BertModel, BertConfig
+    from peft import LoraConfig, get_peft_model
+    from torch.utils.data import Dataset, DataLoader
+
+    model_dir = MODEL_DIR / "Geneformer-V2-104M"
+    print("Loading token/median dictionaries...")
+    token_dict, gene_median_dict = _load_geneformer_dicts()
+
+    print("Loading raw-count splits...")
+    raw_train, raw_val, raw_test = _load_raw_splits()
+
+    SEQ_LEN = 512
+    print(f"Tokenizing cells (seq_len={SEQ_LEN})...")
+    train_seqs = _geneformer_tokenize(raw_train, token_dict, gene_median_dict, max_len=SEQ_LEN)
+    val_seqs   = _geneformer_tokenize(raw_val,   token_dict, gene_median_dict, max_len=SEQ_LEN)
+    test_seqs  = _geneformer_tokenize(raw_test,  token_dict, gene_median_dict, max_len=SEQ_LEN)
+
+    # Pad sequences into tensors
+    def pad_sequences(seqs, pad_id=0, max_len=SEQ_LEN):  # noqa: E306
+        input_ids = torch.full((len(seqs), max_len), pad_id, dtype=torch.long)
+        masks = torch.zeros((len(seqs), max_len), dtype=torch.long)
+        for i, seq in enumerate(seqs):
+            n = min(len(seq), max_len)
+            input_ids[i, :n] = torch.tensor(seq[:n])
+            masks[i, :n] = 1
+        return input_ids, masks
+
+    train_ids, train_masks = pad_sequences(train_seqs)
+    val_ids,   val_masks   = pad_sequences(val_seqs)
+    test_ids,  test_masks  = pad_sequences(test_seqs)
+    y_train_t = torch.tensor(y_train, dtype=torch.long)
+    y_val_t   = torch.tensor(y_val,   dtype=torch.long)
+
+    class CellDataset(Dataset):
+        def __init__(self, ids, masks, labels):
+            self.ids, self.masks, self.labels = ids, masks, labels
+        def __len__(self): return len(self.labels)
+        def __getitem__(self, i):
+            return self.ids[i], self.masks[i], self.labels[i]
+
+    LORA_TRAIN_BS = 16  # training needs activations (3-4x inference memory); 16 safer
+    train_loader = DataLoader(CellDataset(train_ids, train_masks, y_train_t),
+                              batch_size=LORA_TRAIN_BS, shuffle=True, drop_last=False)
+    val_loader   = DataLoader(CellDataset(val_ids,   val_masks,   torch.tensor(y_val,  dtype=torch.long)),
+                              batch_size=LORA_TRAIN_BS * 2, shuffle=False)
+
+    print("Loading Geneformer V2-104M...")
+    config = BertConfig.from_pretrained(str(model_dir))
+    bert = BertModel.from_pretrained(str(model_dir), config=config)
+
+    lora_cfg = LoraConfig(
+        r=LORA_RANK,
+        lora_alpha=LORA_ALPHA,
+        lora_dropout=LORA_DROPOUT,
+        target_modules=["query", "key", "value", "dense"],
+        bias="none",
+    )
+    bert = get_peft_model(bert, lora_cfg)
+    bert.print_trainable_parameters()
+
+    model = GeneformerClassifier(bert, config.hidden_size, n_classes).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
+    criterion = nn.CrossEntropyLoss()
+
+    n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    best_val_f1, best_state = 0.0, None
+    t0 = time.time()
+    epoch = 0
+
+    while time.time() - t0 < time_budget_seconds:
+        model.train()
+        total_loss = 0.0
+        for ids_b, masks_b, labels_b in train_loader:
+            if time.time() - t0 > time_budget_seconds:
+                break
+            ids_b    = ids_b.to(device)
+            masks_b  = masks_b.to(device)
+            labels_b = labels_b.to(device)
+            optimizer.zero_grad()
+            logits = model(ids_b, masks_b)
+            loss = criterion(logits, labels_b)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            total_loss += loss.item()
+
+        model.eval()
+        all_preds = []
+        with torch.no_grad():
+            for ids_b, masks_b, _ in val_loader:
+                logits = model(ids_b.to(device), masks_b.to(device))
+                all_preds.append(logits.argmax(dim=-1).cpu().numpy())
+        val_preds = np.concatenate(all_preds)
+        val_f1 = evaluate_macro_f1(y_val, val_preds)
+
+        if val_f1 > best_val_f1:
+            best_val_f1 = val_f1
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+
+        epoch += 1
+        elapsed = (time.time() - t0) / 60
+        print(f"Epoch {epoch:3d} | loss: {total_loss/len(train_loader):.4f} | val_f1: {val_f1:.4f} | {elapsed:.1f}min")
+
+    print(f"Best val F1: {best_val_f1:.4f} after {epoch} epochs")
+    if best_state:
+        model.load_state_dict(best_state)
+
+    model.eval()
+    all_preds = []
+    with torch.no_grad():
+        for i in range(0, len(test_ids), LORA_TRAIN_BS * 2):
+            ids_b   = test_ids[i:i+LORA_TRAIN_BS*2].to(device)
+            masks_b = test_masks[i:i+LORA_TRAIN_BS*2].to(device)
+            all_preds.append(model(ids_b, masks_b).argmax(dim=-1).cpu().numpy())
+    test_preds = np.concatenate(all_preds)
+
+    training_minutes = (time.time() - t0) / 60
+    macro_f1 = evaluate_macro_f1(y_test, test_preds)
+    accuracy  = evaluate_accuracy(y_test, test_preds)
+    return macro_f1, accuracy, training_minutes, n_trainable
+
+
+# ---------------------------------------------------------------------------
 # Dispatch
 # ---------------------------------------------------------------------------
 
@@ -342,7 +533,7 @@ RUNNERS = {
     ("hvg_baseline",       "logistic_regression"): run_logistic_regression,
     ("hvg_baseline",       "mlp"):                 run_mlp,
     ("geneformer_v2_104m", "linear_probe"):        run_geneformer_linear_probe,
-    ("geneformer_v2_104m", "lora"):                lambda: (_ for _ in ()).throw(NotImplementedError("Exp04")),
+    ("geneformer_v2_104m", "lora"):                run_geneformer_lora,
 }
 
 key = (MODEL_NAME, METHOD_NAME)

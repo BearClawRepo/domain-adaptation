@@ -103,6 +103,13 @@ def download_pancreas_data():
     # Basic preprocessing
     sc.pp.filter_cells(adata, min_genes=200)
     sc.pp.filter_genes(adata, min_cells=3)
+
+    # Save raw counts before normalization (needed for Geneformer tokenization)
+    adata.obs["n_counts"] = np.asarray(adata.X.sum(axis=1)).ravel()
+    raw_path = DATA_DIR / "pancreas_raw.h5ad"
+    adata.write_h5ad(raw_path)
+    print(f"Saved raw counts: {adata.n_obs} cells → {raw_path}")
+
     sc.pp.normalize_total(adata, target_sum=1e4)
     sc.pp.log1p(adata)
     sc.pp.highly_variable_genes(adata, n_top_genes=N_HVG, batch_key=BATCH_COL)

@@ -1,4 +1,5 @@
 commit	macro_f1	model	method	description
 5f993d4	0.764835	hvg_baseline	logistic_regression	HVG+LR baseline (no foundation model; 43K cells, 3K HVG, 20+ classes)
 e1e14d4	0.780296	hvg_baseline	mlp	HVG+MLP 512-dim, 100 epochs, cosine LR; slightly better than LR
-NEXT	0.728683	geneformer_v2_104m	linear_probe	Frozen GF-V2-104M [CLS] emb → LR; log-norm tokenization, seq_len=512; worse than HVG baselines (61 min, LR not converged)
+eac9de1	0.728683	geneformer_v2_104m	linear_probe	Frozen GF-V2-104M [CLS] emb → LR; log-norm tokenization, seq_len=512; below baselines (discard)
+NEXT	0.755390	geneformer_v2_104m	linear_probe	Frozen GF-V2-104M [CLS] emb → LR; raw-count tokenization, seq_len=256; 26 min; still below HVG-MLP
