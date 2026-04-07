@@ -23,7 +23,7 @@ from prepare import (
 # ---------------------------------------------------------------------------
 
 MODEL_NAME  = "hvg_baseline"          # "hvg_baseline" | "geneformer_v2_104m" | "scgpt" | "scfoundation"
-METHOD_NAME = "logistic_regression"   # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt"
+METHOD_NAME = "mlp"                   # "logistic_regression" | "mlp" | "linear_probe" | "lora" | "full_finetune" | "gene_encoder_prompt"
 
 # Hyperparameters
 LEARNING_RATE   = 1e-3

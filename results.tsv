@@ -1,1 +1,2 @@
 commit	macro_f1	model	method	description
+5f993d4	0.764835	hvg_baseline	logistic_regression	HVG+LR baseline (no foundation model; 43K cells, 3K HVG, 20+ classes)
