@@ -1,0 +1,3 @@
+theme: jekyll-theme-minimal
+title: "Domain Adaptation for scRNA-seq"
+description: "Classical correction outperforms adversarial and foundation model methods for pancreatic cell type classification"
